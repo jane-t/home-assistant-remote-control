@@ -1,0 +1,223 @@
+# Template fan driven by the ir_remote virtual buttons.
+#
+# Install: copy to /config/packages/fan_package.yaml and ensure packages are
+# enabled in configuration.yaml:
+#
+#   homeassistant:
+#     packages: !include_dir_named packages
+#
+# IMPORTANT: replace these entity IDs with your actual ones (search this file):
+#   button.ir_living_room_living_room_fan_power_toggle
+#   button.ir_living_room_living_room_fan_speed_plus
+#   button.ir_living_room_fan_living_room_speed_minus      (not used by the fan, only detected)
+#   button.ir_living_room_living_room_fan_swing_toggle
+#   event.ir_living_room_buttons           (the integration's event entity)
+#
+# State tracking: the IR receiver hears every frame — from the original
+# physical remote AND from our own transmitter. The automation below is
+# therefore the ONLY thing that updates the assumed-state helpers; the fan
+# scripts just transmit and let the resulting events drive the bookkeeping.
+# This keeps HA in sync no matter which remote is used.
+#
+# Button names below ("Power Toggle", "Speed plus", ...) must match the names
+# you gave the buttons when learning them — they are the event types fired.
+
+input_boolean:
+  living_room_fan_power:
+    name: Living Room Fan assumed power
+    icon: mdi:fan
+
+  living_room_fan_swing:
+    name: Living Room Fan assumed swing
+    icon: mdi:arrow-oscillating
+
+input_number:
+  living_room_fan_speed:
+    name: Living Room Fan assumed speed
+    min: 1
+    max: 6
+    step: 1
+    icon: mdi:speedometer
+
+automation:
+  - alias: Living Room Fan - track IR button events
+    id: living_room_fan_track_ir_events
+    mode: queued
+    max: 20
+    triggers:
+      - trigger: state
+        entity_id: event.ir_living_room_buttons
+        not_to:
+          - unavailable
+          - unknown
+    actions:
+      - variables:
+          etype: "{{ trigger.to_state.attributes.event_type }}"
+          current_speed: "{{ states('input_number.living_room_fan_speed') | int(1) }}"
+      - choose:
+          # REQUIRES the integration option "Fire single press immediately"
+          # to be ON. In immediate mode every press fires a single event at
+          # once, and a quick second press of the same button fires an
+          # ADDITIONAL "_2x" event — so a _2x event books exactly one more
+          # press (the first press of the pair was already booked).
+          # Substring matching makes this robust to word-order differences in
+          # the learned button names (the event type is the exact name typed
+          # when the button was learned).
+          - conditions: "{{ 'power toggle' in etype | lower }}"
+            sequence:
+              - action: input_boolean.toggle
+                target:
+                  entity_id: input_boolean.living_room_fan_power
+
+          - conditions: "{{ 'swing toggle' in etype | lower }}"
+            sequence:
+              - action: input_boolean.toggle
+                target:
+                  entity_id: input_boolean.living_room_fan_swing
+
+          - conditions: "{{ 'speed plus' in etype | lower }}"
+            sequence:
+              - action: input_number.set_value
+                target:
+                  entity_id: input_number.living_room_fan_speed
+                data:
+                  # Speeds cycle 1..6 with wraparound (6 + 1 -> 1).
+                  value: "{{ (current_speed % 6) + 1 }}"
+
+          - conditions: "{{ 'speed minus' in etype | lower }}"
+            sequence:
+              - action: input_number.set_value
+                target:
+                  entity_id: input_number.living_room_fan_speed
+                data:
+                  # Minus wraps 1 -> 6 (confirmed by observation).
+                  value: "{{ ((current_speed - 2) % 6) + 1 }}"
+
+script:
+  living_room_fan_set_speed:
+    alias: Living Room Fan - set speed
+    description: >-
+      Step the IR fan to a target speed (1-6), or turn it off with target 0.
+      Uses a feedback loop: after each press it waits for the IR receiver to
+      confirm (via the tracking automation updating the helper) before
+      deciding the next press. Self-corrects for missed frames and double-click
+      folding. Debug via this script's Traces page.
+    mode: restart
+    fields:
+      target:
+        description: Target speed 1-6, or 0 to power off.
+        required: true
+        selector:
+          number:
+            min: 0
+            max: 6
+            step: 1
+    sequence:
+      - if:
+          - condition: template
+            value_template: "{{ target | int == 0 }}"
+        then:
+          - if:
+              - condition: state
+                entity_id: input_boolean.living_room_fan_power
+                state: "on"
+            then:
+              - action: button.press
+                target:
+                  entity_id: button.ir_living_room_living_room_fan_power_toggle
+          - stop: "Power off requested"
+      # Make sure the fan is on before stepping the speed.
+      - if:
+          - condition: state
+            entity_id: input_boolean.living_room_fan_power
+            state: "off"
+        then:
+          - action: button.press
+            target:
+              entity_id: button.ir_living_room_living_room_fan_power_toggle
+          - delay:
+              seconds: 1
+      # Closed-loop stepping: press, wait for the receiver-confirmed helper
+      # update, re-evaluate. Bounded to 12 iterations as a safety net.
+      - repeat:
+          while:
+            - condition: template
+              value_template: >-
+                {{ states('input_number.living_room_fan_speed') | int(1) != target | int
+                   and repeat.index <= 12 }}
+          sequence:
+            - variables:
+                current: "{{ states('input_number.living_room_fan_speed') | int(1) }}"
+            - action: button.press
+              target:
+                entity_id: >-
+                  {{ 'button.ir_living_room_living_room_fan_speed_plus'
+                     if target | int > current
+                     else 'button.ir_living_room_fan_living_room_speed_minus' }}
+            # Wait for the tracking automation to register the press (with
+            # "Fire single press immediately" enabled this is near-instant).
+            # The timeout is the lost-frame fallback: if nothing is heard,
+            # loop around and press again.
+            - wait_for_trigger:
+                - trigger: state
+                  entity_id: input_number.living_room_fan_speed
+              timeout:
+                seconds: 2
+              continue_on_timeout: true
+            # Settle pause so the helper is fully up to date (and any _2x
+            # follow-up event has landed) before the next iteration decides
+            # whether another press is needed.
+            - delay:
+                milliseconds: 400
+
+template:
+  - fan:
+      - name: "Living Room Fan"
+        unique_id: living_room_ir_template_fan
+        speed_count: 6
+        state: "{{ is_state('input_boolean.living_room_fan_power', 'on') }}"
+        percentage: >-
+          {{ (states('input_number.living_room_fan_speed') | int(1) * 100 / 6) | round(0) }}
+        oscillating: "{{ is_state('input_boolean.living_room_fan_swing', 'on') }}"
+
+        # The actions below only transmit; the automation above updates the
+        # helpers when the receiver hears the transmitted frames.
+        turn_on:
+          - if:
+              - condition: state
+                entity_id: input_boolean.living_room_fan_power
+                state: "off"
+            then:
+              - action: button.press
+                target:
+                  entity_id: button.ir_living_room_living_room_fan_power_toggle
+
+        turn_off:
+          - if:
+              - condition: state
+                entity_id: input_boolean.living_room_fan_power
+                state: "on"
+            then:
+              - action: button.press
+                target:
+                  entity_id: button.ir_living_room_living_room_fan_power_toggle
+
+        set_percentage:
+          # Delegate to the script. mode: restart on the script means a new
+          # slider move cancels any stepping still in flight.
+          - action: script.living_room_fan_set_speed
+            data:
+              # Map percentage (1-100) to speed 1-6; 0 passes through as off.
+              target: >-
+                {{ 0 if percentage == 0
+                   else [ [ (percentage / 100 * 6) | round(0, 'ceil') | int, 1 ] | max, 6 ] | min }}
+
+        set_oscillating:
+          - if:
+              - condition: template
+                value_template: >-
+                  {{ oscillating != is_state('input_boolean.living_room_fan_swing', 'on') }}
+            then:
+              - action: button.press
+                target:
+                  entity_id: button.ir_living_room_living_room_fan_swing_toggle

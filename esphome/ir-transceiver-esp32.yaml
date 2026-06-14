@@ -1,0 +1,45 @@
+substitutions:
+  name: ir-transceiver
+  friendly_name: IR Transceiver
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+logger:
+
+# ── IR Receiver ──────────────────────────────────────────────────────────────
+# Uses the ESP32 RMT peripheral for accurate timing (recommended over bit-bang).
+# Connect the DATA pin of a TSOP38238 or similar 38kHz receiver to GPIO 34.
+remote_receiver:
+  pin:
+    number: GPIO34
+    inverted: true
+  dump: raw          # Publish raw timings to HA via the infrared platform
+  tolerance: 25%
+  filter: 4us        # Ignore glitches shorter than 4µs
+  idle: 4ms          # Signal considered complete after 4ms of silence
+  memory_blocks: 3   # Increase if long codes are truncated
+
+# ── IR Transmitter ───────────────────────────────────────────────────────────
+# Connect an IR LED (with appropriate series resistor and transistor) to GPIO 32.
+remote_transmitter:
+  pin: GPIO32
+  carrier_duty_percent: 50%
